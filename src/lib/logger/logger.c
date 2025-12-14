@@ -14,6 +14,9 @@ static char *buffer = NULL;
 static size_t size = 0;
 static fd_selector selector = NULL;
 
+static char *out_buffer = NULL;
+static size_t out_size = 0;
+
 #define MAX_LOG_FILE_PATH_LENGTH 255
 
 static char log_file_path[MAX_LOG_FILE_PATH_LENGTH];
@@ -75,59 +78,73 @@ static char *prepend_datetime_to_lines(const char *input, size_t in_size,
 // esta seria la funcion que en realidad escribe a STDOUT, manejada por el
 // selector
 static void logger_handle_write(struct selector_key *key) {
-  if (buffer == NULL || size == 0) {
-    selector_set_interest_key(key, OP_NOOP);
-    return;
-  }
+  if (out_buffer == NULL || out_size == 0) {
 
-  size_t dated_size = 0;
-  char *dated = prepend_datetime_to_lines(buffer, size, &dated_size);
+    if (buffer == NULL || size == 0) {
+      selector_set_interest_key(key, OP_NOOP);
+      return;
+    }
 
-  if (dated == NULL) {
-    perror("prepend_datetime_to_lines");
-    return;
-  }
+    size_t dated_size = 0;
+    char *dated = prepend_datetime_to_lines(buffer, size, &dated_size);
+    if (dated == NULL) {
+      perror("prepend_datetime_to_lines");
+      return;
+    }
 
-  if (log_file_fd != -1) {
-    char *tmp_file = realloc(file_buffer, file_size + dated_size);
-    if (tmp_file != NULL) {
-      file_buffer = tmp_file;
-      memcpy(file_buffer + file_size, dated, dated_size);
-      file_size += dated_size;
-      selector_set_interest(selector, log_file_fd, OP_WRITE);
+    free(buffer);
+    buffer = NULL;
+    size = 0;
+
+    out_buffer = dated;
+    out_size = dated_size;
+
+    if (log_file_fd != -1) {
+      char *tmp = realloc(file_buffer, file_size + out_size);
+      if (tmp != NULL) {
+        file_buffer = tmp;
+        memcpy(file_buffer + file_size, out_buffer, out_size);
+        file_size += out_size;
+        selector_set_interest(selector, log_file_fd, OP_WRITE);
+      }
     }
   }
 
-  ssize_t written = write(key->fd, dated, dated_size);
+  /* Intentar escribir stdout */
+  ssize_t written = write(key->fd, out_buffer, out_size);
 
   if (written > 0) {
-    if ((size_t)written == dated_size) {
-      free(buffer);
-      buffer = NULL;
-      size = 0;
+    if ((size_t)written == out_size) {
+      free(out_buffer);
+      out_buffer = NULL;
+      out_size = 0;
 
       selector_set_interest_key(key, OP_NOOP);
     } else {
-      size_t remain = dated_size - (size_t)written;
-
-      memmove(buffer, buffer + (size - remain), remain);
-      size = remain;
+      memmove(out_buffer, out_buffer + written, out_size - (size_t)written);
+      out_size -= (size_t)written;
     }
   } else if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-    // no se pudo escribir, intento despues
+    /* intento luego */
   } else {
     perror("write");
   }
-
-  free(dated);
 }
 
 // libera y reinicia los recursos relevantes al logger con la excepcion del FD
 // duplicado y el selector_unregister
 static void logger_handle_close(struct selector_key *key) {
-  free(buffer);
-  buffer = NULL;
+  if (buffer != NULL) {
+    free(buffer);
+    buffer = NULL;
+  }
   size = 0;
+
+  if (out_buffer != NULL) {
+    free(out_buffer);
+    out_buffer = NULL;
+  }
+  out_size = 0;
 }
 
 static fd_handler logger_handler = {
@@ -154,14 +171,13 @@ static void logger_file_handle_write(struct selector_key *key) {
 
       selector_set_interest_key(key, OP_NOOP);
     } else {
-      size_t remain = file_size - (size_t)written;
-      memmove(file_buffer, file_buffer + written, remain);
-      file_size = remain;
+      memmove(file_buffer, file_buffer + written, file_size - (size_t)written);
+      file_size -= (size_t)written;
     }
   } else if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-    // no pude escribir, intento despues
+    /* intentar luego */
   } else {
-    perror("write to log file");
+    perror("write log file");
   }
 }
 
@@ -193,15 +209,17 @@ void logger_initialize(fd_selector selector_param, char *file_path) {
   strcpy(log_file_path, file_path);
 
   // abro el archivo con flags no bloqueantes
-  log_file_fd = open(log_file_path, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK, 0644);
+  log_file_fd =
+      open(log_file_path, O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK, 0644);
   if (log_file_fd == -1) {
     perror("open log file");
   }
 
   selector_register(selector, fd, &logger_handler, OP_NOOP, NULL);
-  
+
   if (log_file_fd != -1) {
-    selector_register(selector, log_file_fd, &logger_file_handler, OP_NOOP, NULL);
+    selector_register(selector, log_file_fd, &logger_file_handler, OP_NOOP,
+                      NULL);
   }
 }
 
@@ -249,7 +267,7 @@ void logger_destroy() {
     selector_unregister_fd(selector, log_fd);
   }
   log_fd = -1;
-  
+
   if (log_file_fd != -1) {
     close(log_file_fd);
     selector_unregister_fd(selector, log_file_fd);
