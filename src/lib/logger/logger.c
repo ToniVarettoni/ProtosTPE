@@ -1,8 +1,10 @@
+#include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -80,37 +82,20 @@ static void logger_handle_write(struct selector_key *key) {
     return;
   }
 
-  size_t dated_size = 0;
-  char *dated = prepend_datetime_to_lines(buffer, size, &dated_size);
-
-  if (dated == NULL) {
-    perror("prepend_datetime_to_lines");
-    return;
-  }
-
-  if (log_file_fd != -1) {
-    char *tmp_file = realloc(file_buffer, file_size + dated_size);
-    if (tmp_file != NULL) {
-      file_buffer = tmp_file;
-      memcpy(file_buffer + file_size, dated, dated_size);
-      file_size += dated_size;
-      selector_set_interest(selector, log_file_fd, OP_WRITE);
-    }
-  }
-
-  ssize_t written = write(key->fd, dated, dated_size);
+  ssize_t written = write(key->fd, buffer, size);
 
   if (written > 0) {
-    if ((size_t)written == dated_size) {
+    size_t bytes_written = (size_t)written;
+
+    if (bytes_written >= size) {
       free(buffer);
       buffer = NULL;
       size = 0;
 
       selector_set_interest_key(key, OP_NOOP);
     } else {
-      size_t remain = dated_size - (size_t)written;
-
-      memmove(buffer, buffer + (size - remain), remain);
+      size_t remain = size - bytes_written;
+      memmove(buffer, buffer + bytes_written, remain);
       size = remain;
     }
   } else if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -118,8 +103,6 @@ static void logger_handle_write(struct selector_key *key) {
   } else {
     perror("write");
   }
-
-  free(dated);
 }
 
 // libera y reinicia los recursos relevantes al logger con la excepcion del FD
@@ -216,29 +199,57 @@ void log_to_stdout(char *format, ...) {
   if (real_size < 0)
     return;
 
-  size_t new_size = size + (size_t)real_size;
-  char *tmp = realloc(buffer, new_size + 1);
-  if (tmp == NULL) {
-    perror("realloc");
-    free(buffer);
-    buffer = NULL;
-    size = 0;
+  size_t raw_size = (size_t)real_size;
+  char *raw = malloc(raw_size + 1);
+  if (raw == NULL) {
+    perror("malloc log buffer");
     return;
   }
-  buffer = tmp;
 
   va_start(args, format);
   // aca si me encargo de cargarle al buffer el string pedido
-  vsnprintf(buffer + size, (size_t)real_size + 1, format, args);
+  vsnprintf(raw, raw_size + 1, format, args);
   va_end(args);
 
-  size = new_size;
+  size_t dated_size = 0;
+  char *dated = prepend_datetime_to_lines(raw, raw_size, &dated_size);
+  free(raw);
+  if (dated == NULL) {
+    perror("prepend_datetime_to_lines");
+    return;
+  }
+
+  char *tmp = realloc(buffer, size + dated_size);
+  if (tmp == NULL) {
+    perror("realloc");
+    free(dated);
+    return;
+  }
+  buffer = tmp;
+  memcpy(buffer + size, dated, dated_size);
+  size += dated_size;
+
+  if (log_file_fd != -1) {
+    char *tmp_file = realloc(file_buffer, file_size + dated_size);
+    if (tmp_file == NULL) {
+      perror("realloc log file buffer");
+    } else {
+      file_buffer = tmp_file;
+      memcpy(file_buffer + file_size, dated, dated_size);
+      file_size += dated_size;
+      selector_set_interest(selector, log_file_fd, OP_WRITE);
+    }
+  }
+
+  free(dated);
 
   selector_set_interest(selector, log_fd, OP_WRITE);
 }
 
 void logger_flush(void) {
-  while (buffer != NULL && size > 0 && selector != NULL) {
+  while (((buffer != NULL && size > 0) ||
+          (file_buffer != NULL && file_size > 0)) &&
+         selector != NULL) {
     selector_select(selector);
   }
 }
